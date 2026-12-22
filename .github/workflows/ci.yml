@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install project and development tools
+        run: python -m pip install -e '.[dev]'
+      - name: Lint
+        run: ruff check .
+      - name: Typecheck
+        run: mypy src
+      - name: Create ephemeral local service credentials
+        run: |
+          python - <<'PY'
+          import os
+          import secrets
+          from pathlib import Path
+
+          db_password = secrets.token_urlsafe(24)
+          redis_password = secrets.token_urlsafe(24)
+          env_file = Path(os.environ["RUNNER_TEMP"]) / "ledgercore-ci.env"
+          env_file.write_text(
+              "\n".join(
+                  [
+                      "POSTGRES_USER=ledgercore",
+                      "POSTGRES_DB=ledgercore",
+                      f"POSTGRES_PASSWORD={db_password}",
+                      f"DATABASE_URL=postgresql+asyncpg://ledgercore:{db_password}@127.0.0.1:5432/ledgercore",
+                      f"REDIS_PASSWORD={redis_password}",
+                      f"REDIS_URL=redis://:{redis_password}@127.0.0.1:6379/0",
+                      "KAFKA_BOOTSTRAP_SERVERS=localhost:19092",
+                      "KAFKA_TOPIC=ledger.journals.v1",
+                      "APP_ENV=test",
+                      "LOG_LEVEL=INFO",
+                      "",
+                  ]
+              ),
+              encoding="utf-8",
+          )
+          Path(".env").write_text(env_file.read_text(encoding="utf-8"), encoding="utf-8")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as github_env:
+              github_env.write(f"DATABASE_URL=postgresql+asyncpg://ledgercore:{db_password}@127.0.0.1:5432/ledgercore\n")
+              github_env.write(f"TEST_DATABASE_URL=postgresql+asyncpg://ledgercore:{db_password}@127.0.0.1:5432/ledgercore\n")
+              github_env.write(f"LEDGERCORE_COMPOSE_ENV={env_file}\n")
+          PY
+      - name: Start PostgreSQL, Redis, and Redpanda
+        run: docker compose --env-file "$LEDGERCORE_COMPOSE_ENV" up --wait --wait-timeout 150 -d postgres redis redpanda
+      - name: Apply database migrations
+        run: alembic upgrade head
+      - name: Unit tests
+        run: pytest -m 'not integration'
+      - name: Integration tests
+        run: pytest -m integration
+      - name: Stop local services
+        if: always()
+        run: docker compose --env-file "$LEDGERCORE_COMPOSE_ENV" down -v
+
