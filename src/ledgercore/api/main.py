@@ -3,9 +3,8 @@
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
 from uuid import uuid4
 
 from aiokafka import AIOKafkaProducer

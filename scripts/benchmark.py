@@ -9,7 +9,13 @@ from uuid import uuid4
 import httpx
 
 
-async def benchmark(url: str, account_debit: str, account_credit: str, count: int, concurrency: int) -> None:
+async def benchmark(
+    url: str,
+    account_debit: str,
+    account_credit: str,
+    count: int,
+    concurrency: int,
+) -> None:
     semaphore = asyncio.Semaphore(concurrency)
     latencies: list[float] = []
     failures = 0

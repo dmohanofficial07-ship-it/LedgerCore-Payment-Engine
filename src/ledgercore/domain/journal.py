@@ -6,6 +6,8 @@ from enum import StrEnum
 
 from ledgercore.domain.errors import UnbalancedJournal
 
+MAX_AMOUNT_MINOR = 9_223_372_036_854_775_807
+
 
 class Direction(StrEnum):
     DEBIT = "DR"
@@ -27,8 +29,14 @@ def validate_balanced(lines: list[JournalLine]) -> None:
 
     totals: dict[str, dict[Direction, int]] = defaultdict(lambda: defaultdict(int))
     for line in lines:
+        if type(line.amount_minor) is not int:
+            raise UnbalancedJournal(
+                "Journal line amounts must be integer minor units, never floats."
+            )
         if line.amount_minor <= 0:
             raise UnbalancedJournal("Journal line amounts must be positive minor units.")
+        if line.amount_minor > MAX_AMOUNT_MINOR:
+            raise UnbalancedJournal("Journal line amount exceeds the supported integer range.")
         totals[line.currency][line.direction] += line.amount_minor
 
     if any(amounts[Direction.DEBIT] != amounts[Direction.CREDIT] for amounts in totals.values()):

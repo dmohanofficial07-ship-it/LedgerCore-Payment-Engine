@@ -3,6 +3,7 @@
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,11 +11,13 @@ from ledgercore.api.dependencies import get_session
 from ledgercore.api.schemas import (
     CreateJournalRequest,
     CreateJournalResponse,
+    CreateTransferRequest,
+    CreateTransferResponse,
     HealthResponse,
 )
 from ledgercore.domain.errors import DomainError, IdempotencyConflict, UnknownAccount
 from ledgercore.domain.journal import Direction, JournalLine
-from ledgercore.domain.journal_service import create_journal
+from ledgercore.domain.journal_service import create_journal, create_transfer
 
 router = APIRouter()
 
@@ -46,7 +49,10 @@ async def readyz(request: Request) -> HealthResponse:
         checked_at=datetime.now(UTC),
     )
     if not ready:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=response.model_dump())
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=response.model_dump(),
+        )
     return response
 
 
@@ -60,7 +66,7 @@ async def post_journal(
     payload: CreateJournalRequest,
     request: Request,
     idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=200),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> CreateJournalResponse:
     correlation_id = request.state.correlation_id
     lines = [
@@ -87,4 +93,36 @@ async def post_journal(
     except DomainError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return CreateJournalResponse(transaction_id=result.transaction_id, replayed=result.replayed)
+
+
+@router.post(
+    "/v1/transfers",
+    response_model=CreateTransferResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["transfers"],
+    responses={409: {"description": "Idempotency conflict or request still in progress"}},
+)
+async def post_transfer(
+    payload: CreateTransferRequest,
+    request: Request,
+    idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=200),
+) -> JSONResponse:
+    outcome = await create_transfer(
+        request.app.state.session_factory,
+        idempotency_key=idempotency_key,
+        source_account_code=payload.source_account_code,
+        destination_account_code=payload.destination_account_code,
+        amount_minor=payload.amount_minor,
+        currency=payload.currency,
+        description=payload.description,
+        correlation_id=request.state.correlation_id,
+    )
+    headers = {"Idempotency-Replayed": str(outcome.replayed).lower()}
+    if outcome.retry_after_seconds is not None:
+        headers["Retry-After"] = str(outcome.retry_after_seconds)
+    return JSONResponse(
+        status_code=outcome.status_code,
+        content=outcome.response_body,
+        headers=headers,
+    )
 

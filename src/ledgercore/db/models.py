@@ -12,12 +12,14 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    SmallInteger,
     String,
     UniqueConstraint,
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID as PGUUID
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ledgercore.db.base import Base
@@ -25,12 +27,18 @@ from ledgercore.db.base import Base
 
 class Account(Base):
     __tablename__ = "accounts"
-    __table_args__ = (CheckConstraint("length(currency) = 3", name="currency_length"),)
+    __table_args__ = (
+        CheckConstraint("length(currency) = 3", name="currency_length"),
+        CheckConstraint("normal_balance IN ('DR', 'CR')", name="valid_normal_balance"),
+    )
 
     id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)
     code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    normal_balance: Mapped[str] = mapped_column(
+        String(2), nullable=False, default="DR", server_default="DR"
+    )
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -64,7 +72,9 @@ class JournalEntry(Base):
 
     id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)
     journal_id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("journal_transactions.id", ondelete="RESTRICT"), nullable=False
+        PGUUID(as_uuid=True),
+        ForeignKey("journal_transactions.id", ondelete="RESTRICT"),
+        nullable=False,
     )
     line_number: Mapped[int] = mapped_column(Integer, nullable=False)
     account_id: Mapped[UUID] = mapped_column(
@@ -93,4 +103,43 @@ class OutboxEvent(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class IdempotencyRecord(Base):
+    """Leased request ownership plus the exact completed HTTP result for retries."""
+
+    __tablename__ = "idempotency_records"
+    __table_args__ = (
+        CheckConstraint("state IN ('processing', 'completed')", name="valid_state"),
+        CheckConstraint(
+            "response_status IS NULL OR response_status BETWEEN 100 AND 599",
+            name="valid_response_status",
+        ),
+        CheckConstraint(
+            "(state = 'processing' AND locked_until IS NOT NULL AND lease_token IS NOT NULL "
+            "AND response_status IS NULL AND response_body IS NULL) OR "
+            "(state = 'completed' AND locked_until IS NULL AND lease_token IS NULL "
+            "AND response_status IS NOT NULL AND response_body IS NOT NULL)",
+            name="state_consistency",
+        ),
+        Index(
+            "ix_idempotency_records_expired_processing",
+            "locked_until",
+            postgresql_where=text("state = 'processing'"),
+        ),
+    )
+
+    idempotency_key: Mapped[str] = mapped_column(String(200), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_token: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+    response_status: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    response_body: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
 

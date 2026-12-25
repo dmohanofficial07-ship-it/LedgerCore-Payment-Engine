@@ -2,8 +2,8 @@
 
 from collections.abc import Sequence
 
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "0001_initial"
@@ -20,7 +20,9 @@ def upgrade() -> None:
         sa.Column("name", sa.String(length=200), nullable=False),
         sa.Column("currency", sa.String(length=3), nullable=False),
         sa.Column("is_active", sa.Boolean(), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False
+        ),
         sa.CheckConstraint("length(currency) = 3", name="ck_accounts_currency_length"),
         sa.PrimaryKeyConstraint("id", name="pk_accounts"),
         sa.UniqueConstraint("code", name="uq_accounts_code"),
@@ -32,7 +34,9 @@ def upgrade() -> None:
         sa.Column("request_hash", sa.String(length=64), nullable=False),
         sa.Column("description", sa.String(length=500), nullable=False),
         sa.Column("correlation_id", sa.String(length=128), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False
+        ),
         sa.PrimaryKeyConstraint("id", name="pk_journal_transactions"),
         sa.UniqueConstraint("idempotency_key", name="uq_journal_transactions_idempotency_key"),
     )
@@ -49,7 +53,10 @@ def upgrade() -> None:
         sa.CheckConstraint("direction IN ('DR', 'CR')", name="ck_journal_entries_valid_direction"),
         sa.CheckConstraint("length(currency) = 3", name="ck_journal_entries_currency_length"),
         sa.ForeignKeyConstraint(
-            ["account_id"], ["accounts.id"], name="fk_journal_entries_account_id_accounts", ondelete="RESTRICT"
+            ["account_id"],
+            ["accounts.id"],
+            name="fk_journal_entries_account_id_accounts",
+            ondelete="RESTRICT",
         ),
         sa.ForeignKeyConstraint(
             ["journal_id"], ["journal_transactions.id"],
@@ -65,7 +72,9 @@ def upgrade() -> None:
         sa.Column("id", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("event_type", sa.String(length=100), nullable=False),
         sa.Column("payload", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False
+        ),
         sa.Column("published_at", sa.DateTime(timezone=True), nullable=True),
         sa.PrimaryKeyConstraint("id", name="pk_outbox_events"),
     )

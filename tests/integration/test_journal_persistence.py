@@ -68,9 +68,14 @@ async def test_posting_is_idempotent_and_writes_outbox_event() -> None:
             ).all()
             journal = await session.get(JournalTransaction, first.transaction_id)
             outbox = (await session.scalars(select(OutboxEvent))).all()
+            matching_outbox = [
+                event
+                for event in outbox
+                if event.payload["transaction_id"] == str(first.transaction_id)
+            ]
             assert len(entries) == 2
             assert journal is not None
-            assert len([event for event in outbox if event.payload["transaction_id"] == str(first.transaction_id)]) == 1
+            assert len(matching_outbox) == 1
 
         async with factory() as session:
             with pytest.raises(IdempotencyConflict):

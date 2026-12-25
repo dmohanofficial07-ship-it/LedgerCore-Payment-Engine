@@ -6,13 +6,15 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ledgercore.domain.transfer import MAX_AMOUNT_MINOR
+
 
 class JournalLineRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     account_code: str = Field(min_length=1, max_length=64)
     direction: Literal["DR", "CR"]
-    amount_minor: int = Field(gt=0, le=9_223_372_036_854_775_807)
+    amount_minor: int = Field(strict=True, gt=0, le=MAX_AMOUNT_MINOR)
     currency: str = Field(min_length=3, max_length=3, pattern="^[A-Z]{3}$")
 
 
@@ -26,6 +28,24 @@ class CreateJournalRequest(BaseModel):
 class CreateJournalResponse(BaseModel):
     transaction_id: UUID
     replayed: bool
+
+
+class CreateTransferRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_account_code: str = Field(min_length=1, max_length=64)
+    destination_account_code: str = Field(min_length=1, max_length=64)
+    amount_minor: int = Field(strict=True, gt=0, le=MAX_AMOUNT_MINOR)
+    currency: str = Field(min_length=3, max_length=3, pattern="^[A-Z]{3}$")
+    description: str = Field(min_length=1, max_length=500)
+
+
+class CreateTransferResponse(BaseModel):
+    transaction_id: UUID
+    source_account_code: str
+    destination_account_code: str
+    amount_minor: int
+    currency: str
 
 
 class HealthResponse(BaseModel):

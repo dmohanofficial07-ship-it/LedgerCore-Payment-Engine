@@ -16,3 +16,15 @@ class UnknownAccount(DomainError):
 class IdempotencyConflict(DomainError):
     """An idempotency key was reused for a different request body."""
 
+
+class IdempotencyInProgress(DomainError):
+    """A matching request currently owns a live idempotency lease."""
+
+
+class InvalidTransfer(DomainError):
+    """Transfer accounts or amount violate a domain rule."""
+
+
+class InsufficientFunds(InvalidTransfer):
+    """The source account's derived ledger balance cannot fund the transfer."""
+
