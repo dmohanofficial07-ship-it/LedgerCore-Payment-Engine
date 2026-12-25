@@ -1,6 +1,6 @@
 """API request and response contracts."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
@@ -52,4 +52,25 @@ class HealthResponse(BaseModel):
     status: Literal["ok", "not_ready"]
     dependencies: dict[str, bool]
     checked_at: datetime
+
+
+class AccountBalanceResponse(BaseModel):
+    account_id: UUID
+    account_code: str
+    currency: str
+    balance_minor: int
+
+
+class SettlementBatchResponse(BaseModel):
+    batch_date: date
+    currency: str
+    transfer_count: int
+    gross_minor: int
+    status: Literal["reconciled"]
+    reconciled_at: datetime | None
+
+
+class DailyReconciliationResponse(BaseModel):
+    date: date
+    batches: list[SettlementBatchResponse]
 

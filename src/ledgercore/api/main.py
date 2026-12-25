@@ -37,6 +37,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.engine = engine
         app.state.session_factory = session_factory
         app.state.redis_client = redis_client
+        app.state.settings = runtime_settings
         app.state.kafka_producer = producer
         app.state.kafka_started = False
         try:

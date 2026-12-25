@@ -1,6 +1,6 @@
 """Persistence records. No mutable account balance is stored here."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -65,7 +65,9 @@ class JournalEntry(Base):
         CheckConstraint("amount_minor > 0", name="positive_amount"),
         CheckConstraint("direction IN ('DR', 'CR')", name="valid_direction"),
         CheckConstraint("length(currency) = 3", name="currency_length"),
-        UniqueConstraint("journal_id", "line_number", name="journal_line"),
+        UniqueConstraint(
+            "journal_id", "line_number", name="uq_journal_entries_journal_line"
+        ),
         Index("ix_journal_entries_account_id", "account_id"),
         Index("ix_journal_entries_journal_id", "journal_id"),
     )
@@ -92,7 +94,8 @@ class OutboxEvent(Base):
         Index(
             "ix_outbox_events_pending_created_at",
             "created_at",
-            postgresql_where=text("published_at IS NULL"),
+            "next_attempt_at",
+            postgresql_where=text("published_at IS NULL AND dead_lettered_at IS NULL"),
         ),
     )
 
@@ -103,6 +106,62 @@ class OutboxEvent(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    last_error: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    dead_lettered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class ProcessedEvent(Base):
+    """Durable consumer deduplication marker committed with its settlement update."""
+
+    __tablename__ = "processed_events"
+    __table_args__ = (
+        CheckConstraint("length(currency) = 3", name="currency_length"),
+        CheckConstraint("gross_minor > 0", name="positive_gross_minor"),
+    )
+
+    event_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    transaction_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("journal_transactions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    batch_date: Mapped[date] = mapped_column(nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    gross_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    processed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class SettlementBatch(Base):
+    """One reconciled daily transfer aggregate per currency."""
+
+    __tablename__ = "settlement_batches"
+    __table_args__ = (
+        CheckConstraint("length(currency) = 3", name="currency_length"),
+        CheckConstraint("transfer_count >= 0", name="nonnegative_transfer_count"),
+        CheckConstraint("gross_minor >= 0", name="nonnegative_gross_minor"),
+        CheckConstraint("status IN ('reconciled')", name="valid_status"),
+        UniqueConstraint(
+            "batch_date", "currency", name="uq_settlement_batches_daily_currency"
+        ),
+        Index("ix_settlement_batches_date", "batch_date"),
+    )
+
+    id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)
+    batch_date: Mapped[date] = mapped_column(nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    transfer_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    gross_minor: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="reconciled")
+    reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class IdempotencyRecord(Base):

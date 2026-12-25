@@ -28,3 +28,7 @@ class InvalidTransfer(DomainError):
 class InsufficientFunds(InvalidTransfer):
     """The source account's derived ledger balance cannot fund the transfer."""
 
+
+class ReconciliationError(Exception):
+    """An event cannot be reconciled against its immutable journal transaction."""
+
