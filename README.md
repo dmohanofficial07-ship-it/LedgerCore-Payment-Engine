@@ -18,7 +18,16 @@ flowchart LR
     API -->|/healthz and /readyz| Probe[Orchestrator]
 ```
 
-There is no account balance column. A balance is derived by summing an account's immutable journal entries. Each journal must balance debits and credits per currency, and deferred PostgreSQL triggers reject missing or unbalanced journals at commit; PostgreSQL also rejects journal entry updates and deletes. The API inserts the journal, its lines, and an outbox record in one transaction. The worker publishes transfer events with the outbox ID as the Kafka key, records retry state with capped exponential backoff, and routes exhausted or invalid events to the transfer DLQ. Its Kafka consumer commits offsets only after the settlement transaction commits. The `processed_events` primary key makes redelivery a no-op for settlement totals.
+## Core invariants
+
+- Accounts hold no mutable balance. Balances derive from immutable `journal_entries`; PostgreSQL rejects entry updates and deletes.
+- Every journal balances debit and credit minor units per currency. Deferred PostgreSQL triggers check the committed journal, and money inputs reject floats and non-positive integers.
+- Transfers lock account UUIDs in sorted order and respect each account's natural debit or credit side.
+- An idempotency record binds a key to a canonical request hash. Reclaimed leases get a new fencing token, so an old worker cannot overwrite a newer response.
+- Journal, entries, and outbox event commit together. Kafka delivery is at least once; `processed_events.event_id` makes settlement effects idempotent.
+- PostgreSQL is the balance and settlement source of truth. Redis is a TTL cache; reads fall back to PostgreSQL and new journal/transfer writes invalidate affected account keys.
+
+The worker publishes transfer events with the outbox ID as the Kafka key, records retry state with capped exponential backoff, and routes exhausted or invalid events to the transfer DLQ. Its Kafka consumer commits offsets only after the settlement transaction commits.
 
 ## Start locally
 
@@ -64,11 +73,15 @@ curl.exe -X POST http://localhost:8000/v1/transfers `
   -d '{"source_account_code":"cash:clearing:usd","destination_account_code":"cash:reserve:usd","amount_minor":500,"currency":"USD","description":"move clearing funds to reserve"}'
 ```
 
-The benchmark harness posts fresh journal requests against the seeded accounts:
+The benchmark harness supports unique transfer bursts, retry storms after the original request has completed, opposing account transfers, or all three. It prints transaction TPS, request RPS, p50/p95/p99 latency, deduplicated retry count, failures, and before/after balance totals. It exits non-zero on request failures or any balance drift. Supply account IDs from the balance endpoint or a local SQL lookup:
 
 ```powershell
-python scripts/benchmark.py --count 1000 --concurrency 25
+$accountAId = (docker compose --env-file .env exec -T postgres psql -U ledgercore -d ledgercore -Atc "SELECT id FROM accounts WHERE code='cash:clearing:usd';").Trim()
+$accountBId = (docker compose --env-file .env exec -T postgres psql -U ledgercore -d ledgercore -Atc "SELECT id FROM accounts WHERE code='cash:reserve:usd';").Trim()
+python scripts/benchmark.py --account-a-id $accountAId --account-b-id $accountBId --count 100 --concurrency 25 --amount-minor 100 --scenario all --retry-count 5
 ```
+
+Both accounts need enough initial funds for the selected burst size. Narrow a run with `--scenario transfer-burst`, `--scenario retry-storm`, or `--scenario opposing`.
 
 Replay a journal request with its stable idempotency key, or replay and rebuild a settlement day or one currency batch from transfer outbox events:
 
@@ -110,6 +123,17 @@ $env:TEST_DATABASE_URL = $env:DATABASE_URL
 
 The integration tests write uniquely named test accounts, journal entries, idempotency records, outbox events, and settlement contributions. Use a disposable database. GitHub Actions creates temporary service credentials and runs the migration and both test groups against fresh services.
 
+Failure-mode coverage:
+
+| Failure mode | Test |
+| --- | --- |
+| Payload mismatch returns 409 | `test_payload_mismatch_returns_409_without_second_posting` |
+| Insufficient funds is stored and replayed | `test_insufficient_funds_rejection_is_stored_and_replayed` |
+| Live lease rejects; expired lease is reclaimed | `test_live_lease_returns_409_and_expired_lease_is_recovered` |
+| Stale lease owner is fenced | `test_reclaimed_lease_fences_original_worker` |
+| Exhausted outbox event reaches DLQ | `test_outbox_retries_with_backoff_then_routes_exhausted_event_to_dlq` |
+| Retry and consumer replay do not double-post | `test_duplicate_retry_replays_status_and_exact_body`, `test_consumer_deduplicates_daily_totals_and_balance_endpoint_derives_ledger`, and `test_posting_is_idempotent_and_writes_outbox_event` |
+
 ### Compose end-to-end verification
 
 Ensure `.env` uses the Compose service names (`postgres`, `redis`, `redpanda`) in its URLs and sets `KAFKA_TOPIC=ledger.transfers.v1`, then run:
@@ -121,7 +145,7 @@ $day = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
 curl.exe -X POST http://localhost:8000/v1/journals `
   -H "Content-Type: application/json" `
   -H "Idempotency-Key: e2e-opening-$day" `
-  -d '{"description":"e2e opening balance","entries":[{"account_code":"cash:clearing:usd","direction":"DR","amount_minor":10000,"currency":"USD"},{"account_code":"customer:payable:usd","direction":"CR","amount_minor":10000,"currency":"USD"}]}'
+  -d '{"description":"e2e opening balance","entries":[{"account_code":"cash:clearing:usd","direction":"DR","amount_minor":100000,"currency":"USD"},{"account_code":"cash:reserve:usd","direction":"DR","amount_minor":100000,"currency":"USD"},{"account_code":"customer:payable:usd","direction":"CR","amount_minor":200000,"currency":"USD"}]}'
 curl.exe -X POST http://localhost:8000/v1/transfers `
   -H "Content-Type: application/json" `
   -H "Idempotency-Key: e2e-transfer-$day" `
@@ -132,7 +156,50 @@ $accountId = (docker compose --env-file .env exec -T postgres psql -U ledgercore
 curl.exe "http://localhost:8000/v1/accounts/$accountId/balance"
 ```
 
-The daily response should include a USD batch with one transfer and `gross_minor` of 500 on a fresh database. The clearing balance should be 9,500 minor units.
+The daily response should include a USD batch with one transfer and `gross_minor` of 500 on a fresh database. The clearing balance should be 99,500 minor units. Both cash accounts now have enough funds to run the opposing-transfer benchmark.
+
+### Full verification and commit
+
+With `.env` configured for Compose (`postgres:5432` internally) and Docker Desktop running, these PowerShell commands run the complete checks against the Compose PostgreSQL 16 service and then create the feature commit:
+
+```powershell
+docker compose --env-file .env up --wait -d postgres redis redpanda
+$env:DATABASE_URL = "postgresql+asyncpg://ledgercore:<url-encoded-password>@localhost:5433/ledgercore"
+$env:TEST_DATABASE_URL = $env:DATABASE_URL
+.\.venv\Scripts\ruff.exe check .
+.\.venv\Scripts\mypy.exe src
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m alembic check
+.\.venv\Scripts\python.exe -m pytest -m "not integration"
+.\.venv\Scripts\python.exe -m pytest -m integration
+git diff --check
+git add .
+git commit -m "perf: add transfer benchmark and verification docs"
+```
+
+Use a URL-encoded database password in the local test URL. Compose PostgreSQL listens on host port `5433` so a local PostgreSQL service can keep host port `5432`; containers connect to `postgres:5432`.
+
+## Measured Results
+
+Paste output from a real benchmark run here. No results are claimed until the harness runs against a named environment.
+
+```text
+run_date_utc=<YYYY-MM-DD>
+commit=<git-sha>
+environment=<CPU, memory, Docker/host, PostgreSQL and Redpanda versions>
+command=<exact scripts/benchmark.py command>
+scenario=<transfer-burst | retry-storm | opposing | all>
+requests=<count>
+created_transfers=<count>
+deduplicated_retry_count=<count>
+failures=<count>
+tps=<transactions/second>
+request_rps=<requests/second>
+p50_ms=<latency>
+p95_ms=<latency>
+p99_ms=<latency>
+balance_drift_minor=<0 expected>
+```
 
 ## Operational notes
 
@@ -149,5 +216,10 @@ The daily response should include a USD batch with one transfer and `gross_minor
 
 ## Trade-offs
 
-<!-- TODO: Record project-specific trade-offs, rejected alternatives, and the rationale agreed by the owning team. -->
+- Append-only entries provide a durable audit trail and keep balances explainable, at the cost of aggregation work. Short-lived Redis caches reduce read cost without becoming a correctness dependency.
+- Fenced idempotency uses PostgreSQL leases and compare-and-set completion. It prevents stale owners from replacing newer results, while a request can still be retried after lease expiry.
+- The transactional outbox makes ledger commits and event creation atomic, but publication remains at least once. Settlement deduplication is durable in PostgreSQL; any future consumer must also dedupe by `event_id`.
+- Exponential retries keep transient broker faults off the hot path. The DLQ stops poison events from blocking the relay, but operations must inspect and replay them deliberately.
+- Settlement batches are UTC-day/currency aggregates. The replay command rebuilds a selected date or batch from durable outbox events and deduplicated contributions.
+- Compose pins PostgreSQL 16 for the declared stack and publishes it on host port 5433 to avoid colliding with a local PostgreSQL service on 5432.
 

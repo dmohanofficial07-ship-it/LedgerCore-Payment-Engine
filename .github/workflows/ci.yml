@@ -38,11 +38,14 @@ jobs:
                       "POSTGRES_USER=ledgercore",
                       "POSTGRES_DB=ledgercore",
                       f"POSTGRES_PASSWORD={db_password}",
-                      f"DATABASE_URL=postgresql+asyncpg://ledgercore:{db_password}@127.0.0.1:5432/ledgercore",
+                      # Compose uses PostgreSQL 16 internally on 5432 and publishes it on 5433.
+                      f"DATABASE_URL=postgresql+asyncpg://ledgercore:{db_password}@127.0.0.1:5433/ledgercore",
                       f"REDIS_PASSWORD={redis_password}",
                       f"REDIS_URL=redis://:{redis_password}@127.0.0.1:6379/0",
                       "KAFKA_BOOTSTRAP_SERVERS=localhost:19092",
-                      "KAFKA_TOPIC=ledger.journals.v1",
+                      "KAFKA_TOPIC=ledger.transfers.v1",
+                      "KAFKA_JOURNAL_TOPIC=ledger.journals.v1",
+                      "KAFKA_DLQ_TOPIC=ledger.transfers.dlq.v1",
                       "APP_ENV=test",
                       "LOG_LEVEL=INFO",
                       "",
@@ -52,11 +55,12 @@ jobs:
           )
           Path(".env").write_text(env_file.read_text(encoding="utf-8"), encoding="utf-8")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as github_env:
-              github_env.write(f"DATABASE_URL=postgresql+asyncpg://ledgercore:{db_password}@127.0.0.1:5432/ledgercore\n")
-              github_env.write(f"TEST_DATABASE_URL=postgresql+asyncpg://ledgercore:{db_password}@127.0.0.1:5432/ledgercore\n")
+              github_env.write(f"DATABASE_URL=postgresql+asyncpg://ledgercore:{db_password}@127.0.0.1:5433/ledgercore\n")
+              github_env.write(f"TEST_DATABASE_URL=postgresql+asyncpg://ledgercore:{db_password}@127.0.0.1:5433/ledgercore\n")
               github_env.write(f"LEDGERCORE_COMPOSE_ENV={env_file}\n")
           PY
       - name: Start PostgreSQL, Redis, and Redpanda
+        # Compose runs postgres:16.16 on container port 5432, published to host port 5433.
         run: docker compose --env-file "$LEDGERCORE_COMPOSE_ENV" up --wait --wait-timeout 150 -d postgres redis redpanda
       - name: Apply database migrations
         run: alembic upgrade head
