@@ -64,6 +64,8 @@ jobs:
         run: docker compose --env-file "$LEDGERCORE_COMPOSE_ENV" up --wait --wait-timeout 150 -d postgres redis redpanda
       - name: Apply database migrations
         run: alembic upgrade head
+      - name: Verify migration model parity
+        run: alembic check
       - name: Unit tests
         run: pytest -m 'not integration'
       - name: Integration tests

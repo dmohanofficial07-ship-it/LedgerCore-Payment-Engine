@@ -31,7 +31,7 @@ The worker publishes transfer events with the outbox ID as the Kafka key, record
 
 ## Start locally
 
-1. Copy `.env.example` to `.env` and replace both `CHANGE_ME` placeholders. Keep the database and Redis URLs in sync with those values; URL-encode reserved characters in passwords.
+1. Copy `.env.example` to `.env`. For native Windows, keep the `localhost` URLs. For Compose, use the documented Compose URL overrides (`postgres`, `redis`, and `redpanda`). Replace `CHANGE_ME` values where used, and URL-encode reserved characters in passwords.
 2. Start all services and apply the initial migration:
 
    ```powershell
@@ -89,6 +89,66 @@ Replay a journal request with its stable idempotency key, or replay and rebuild 
 python scripts/replay.py payment.json --idempotency-key payment-123
 docker compose --env-file .env exec -T api python scripts/replay.py --date 2026-12-25
 docker compose --env-file .env exec -T api python scripts/replay.py --batch 2026-12-25:USD
+```
+
+## Local Native Windows (Docker-Free) Runbook
+
+Use the native services when Docker Desktop is unavailable: PostgreSQL 19 on `localhost:5432`, Redis or Memurai on `localhost:6379`, and Kafka in KRaft mode on `localhost:9092`. Kafka's [local quickstart](https://kafka.apache.org/44/getting-started/quickstart/) requires JDK 17 or later. [Memurai's Windows setup](https://docs.memurai.com/en/installation) can install it as a native service on port 6379 and requires administrator privileges. Start each service first and configure `.env` with the native URLs in `.env.example`; make sure Kafka has the LedgerCore transfer, journal, and DLQ topics available. Keep `.env` private.
+
+From the extracted Kafka directory, bootstrap the single-node KRaft broker once, then leave it running in that window. Do not format its storage again after the first initialization:
+
+```powershell
+$clusterId = (& .\bin\windows\kafka-storage.bat random-uuid).Trim()
+.\bin\windows\kafka-storage.bat format --standalone -t $clusterId -c .\config\server.properties
+.\bin\windows\kafka-server-start.bat .\config\server.properties
+```
+
+In another Kafka-directory window, create the three local topics once:
+
+```powershell
+.\bin\windows\kafka-topics.bat --bootstrap-server localhost:9092 --create --if-not-exists --topic ledger.transfers.v1 --partitions 1 --replication-factor 1
+.\bin\windows\kafka-topics.bat --bootstrap-server localhost:9092 --create --if-not-exists --topic ledger.journals.v1 --partitions 1 --replication-factor 1
+.\bin\windows\kafka-topics.bat --bootstrap-server localhost:9092 --create --if-not-exists --topic ledger.transfers.dlq.v1 --partitions 1 --replication-factor 1
+```
+
+In the first PowerShell window, apply migrations and start the API:
+
+```powershell
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m uvicorn ledgercore.api.main:app --host 127.0.0.1 --port 8000
+```
+
+In a second PowerShell window, start the outbox relay and reconciliation worker:
+
+```powershell
+.\.venv\Scripts\python.exe -m ledgercore.messaging.worker
+```
+
+In a third PowerShell window, run read-only health checks, seed the sample accounts, and post a balanced opening journal so both cash accounts can participate in the transfer benchmark. Seeding, journals, transfers, and the benchmark write ledger data; use a dedicated local development database, never production:
+
+```powershell
+.\scripts\smoke_check.ps1
+.\.venv\Scripts\python.exe scripts/seed.py
+$day = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+curl.exe -X POST http://localhost:8000/v1/journals `
+  -H "Content-Type: application/json" `
+  -H "Idempotency-Key: native-opening-$day" `
+  -d '{"description":"native opening balance","entries":[{"account_code":"cash:clearing:usd","direction":"DR","amount_minor":100000,"currency":"USD"},{"account_code":"cash:reserve:usd","direction":"DR","amount_minor":100000,"currency":"USD"},{"account_code":"customer:payable:usd","direction":"CR","amount_minor":200000,"currency":"USD"}]}'
+curl.exe -X POST http://localhost:8000/v1/transfers `
+  -H "Content-Type: application/json" `
+  -H "Idempotency-Key: native-transfer-$day" `
+  -d '{"source_account_code":"cash:clearing:usd","destination_account_code":"cash:reserve:usd","amount_minor":500,"currency":"USD","description":"native settlement transfer"}'
+Start-Sleep -Seconds 3
+curl.exe "http://localhost:8000/v1/reconciliation/daily?date=$day"
+$accountId = (psql -h localhost -p 5432 -U ledgercore -d ledgercore -Atc "SELECT id FROM accounts WHERE code='cash:clearing:usd';").Trim()
+curl.exe "http://localhost:8000/v1/accounts/$accountId/balance"
+```
+
+The smoke script only sends `GET /healthz` and `GET /readyz`; it does not create or change ledger data. After opening both cash accounts, run the live transfer benchmark:
+
+```powershell
+$accountBId = (psql -h localhost -p 5432 -U ledgercore -d ledgercore -Atc "SELECT id FROM accounts WHERE code='cash:reserve:usd';").Trim()
+.\.venv\Scripts\python.exe scripts/benchmark.py --account-a-id $accountId --account-b-id $accountBId --count 100 --concurrency 25 --amount-minor 100 --scenario all --retry-count 5
 ```
 
 ## Tests and quality checks
@@ -158,9 +218,9 @@ curl.exe "http://localhost:8000/v1/accounts/$accountId/balance"
 
 The daily response should include a USD batch with one transfer and `gross_minor` of 500 on a fresh database. The clearing balance should be 99,500 minor units. Both cash accounts now have enough funds to run the opposing-transfer benchmark.
 
-### Full verification and commit
+### Full Compose verification
 
-With `.env` configured for Compose (`postgres:5432` internally) and Docker Desktop running, these PowerShell commands run the complete checks against the Compose PostgreSQL 16 service and then create the feature commit:
+With `.env` configured for Compose (`postgres:5432` internally) and Docker Desktop running, these PowerShell commands run the complete checks against the Compose PostgreSQL 16 service:
 
 ```powershell
 docker compose --env-file .env up --wait -d postgres redis redpanda
@@ -173,20 +233,18 @@ $env:TEST_DATABASE_URL = $env:DATABASE_URL
 .\.venv\Scripts\python.exe -m pytest -m "not integration"
 .\.venv\Scripts\python.exe -m pytest -m integration
 git diff --check
-git add .
-git commit -m "perf: add transfer benchmark and verification docs"
 ```
 
 Use a URL-encoded database password in the local test URL. Compose PostgreSQL listens on host port `5433` so a local PostgreSQL service can keep host port `5432`; containers connect to `postgres:5432`.
 
 ## Measured Results
 
-Paste output from a real benchmark run here. No results are claimed until the harness runs against a named environment.
+This section is gated: paste output here only after a real benchmark run completes successfully against a named environment. Do not use estimates or sample numbers.
 
 ```text
 run_date_utc=<YYYY-MM-DD>
 commit=<git-sha>
-environment=<CPU, memory, Docker/host, PostgreSQL and Redpanda versions>
+environment=<CPU, memory, Windows/Docker host, PostgreSQL and Kafka/Redpanda versions>
 command=<exact scripts/benchmark.py command>
 scenario=<transfer-burst | retry-storm | opposing | all>
 requests=<count>
